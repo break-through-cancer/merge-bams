@@ -3,5 +3,6 @@
     "write_to_cache": true,
     "outdir": "$.params.dataset.s3|/data/",
     "gatk_docker": "$.dataset.params.gatk_docker",
+    "premerged_bam": "$.dataset.params.premerged_bam",
     "minimum_allele_frequency": "0.0"
 }
