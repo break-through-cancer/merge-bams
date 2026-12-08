@@ -7,11 +7,17 @@
         "title": "gatk docker",
         "description": " Docker image to use for Mutect2 tasks. This is only used for backends configured to use docker.",
         "type": "string",
-        "default":"broadinstitute/gatk:4.2.4.0"
+        "default": "broadinstitute/gatk:4.2.4.0"
+      },
+      "premerged_bam": {
+        "title": "Pre-merged BAM (optional)",
+        "description": "S3 path to an already-merged BAM (e.g. merged.preheader.bam from a run that failed after the merge). If set, the merge is skipped and only the SM header rewrite, reheader and index run.",
+        "type": "string",
+        "default": ""
       }
     },
     "required": [
-        "gatk_docker"
+      "gatk_docker"
     ]
   },
   "ui": {}

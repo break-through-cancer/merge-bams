@@ -11,6 +11,9 @@ Parameters + defaults
 params.outdir      = params.outdir      ?: "results"
 params.gatk_docker = params.gatk_docker ?: "broadinstitute/gatk:4.5.0.0"
 params.max_sm_len  = params.max_sm_len  ?: 200
+// Optional: path to an already-merged (pre-header-fix) BAM. When set, the slow merge is skipped
+// and only the SM rewrite + reheader + index run on it. --bams is still used to build the SM name.
+params.premerged_bam = params.premerged_bam ?: null
 
 
 /*
@@ -70,7 +73,7 @@ println "Unified SM = ${unifiedSM}"
 
 /*
 ============================================================
-PROCESS — MERGE_ALL_BAMS_AND_FIX_SM_HEADER
+PROCESSES — MERGE_BAMS then FIX_SM_HEADER
 ============================================================
 What this does:
 - Merge BAMs with MergeSamFiles
@@ -80,14 +83,41 @@ What this does:
 - Reindex final BAM
 ============================================================
 */
-process MERGE_ALL_BAMS_AND_FIX_SM_HEADER {
+process MERGE_BAMS {
 
+    // Slow step (hours). Kept separate from the header fix so a header problem
+    // never forces a repeat of the merge.
     tag "merge_all"
+    container "${params.gatk_docker}"
+
+    input:
+        path bams
+
+    output:
+        path "merged.preheader.bam"
+
+    script:
+        def inputFlags = bams.collect { "-I ${it}" }.join(' ')
+
+    """
+    set -euo pipefail
+    echo "=== MERGING BAMs ==="
+    gatk MergeSamFiles \\
+        ${inputFlags} \\
+        -O merged.preheader.bam
+    """
+}
+
+
+process FIX_SM_HEADER {
+
+    // Fast step: SM rewrite + reheader + index.
+    tag "reheader"
     container "${params.gatk_docker}"
     publishDir "${params.outdir}", mode: 'copy'
 
     input:
-        path bams
+        path preheader_bam
         val unified_sm
         val manifest_lines
 
@@ -97,7 +127,6 @@ process MERGE_ALL_BAMS_AND_FIX_SM_HEADER {
         path "merged.sm_manifest.txt"
 
     script:
-        def inputFlags = bams.collect { "-I ${it}" }.join(' ')
         def manifestText = manifest_lines.join('\n')
 
     """
@@ -110,13 +139,8 @@ inputs:
 ${manifestText}
 EOF
 
-    echo "=== MERGING BAMs ==="
-    gatk MergeSamFiles \\
-        ${inputFlags} \\
-        -O merged.preheader.bam
-
     echo "=== EXTRACT ORIGINAL HEADER ==="
-    samtools view -H merged.preheader.bam > merged.header.sam
+    samtools view -H ${preheader_bam} > merged.header.sam
 
     echo "=== REWRITE ONLY SM ON @RG LINES ==="
     awk -v SM="${unified_sm}" 'BEGIN{FS=OFS="\\t"}
@@ -170,15 +194,19 @@ EOF
     fi
 
     echo "=== REHEADER MERGED BAM ==="
-    samtools reheader -o merged.bam merged.header.smfixed.sam merged.preheader.bam
+    # samtools reheader has no -o option: it writes the new BAM to stdout
+    samtools reheader merged.header.smfixed.sam ${preheader_bam} > merged.bam
 
     echo "=== INDEX FINAL BAM ==="
-    samtools index -o merged.bam.bai merged.bam
+    # samtools index takes the output index as a positional argument, not -o
+    samtools index merged.bam merged.bam.bai
 
-    test -f merged.bam
-    test -f merged.bam.bai
+    echo "=== SANITY CHECKS ==="
+    samtools quickcheck -v merged.bam
+    test -s merged.bam
+    test -s merged.bam.bai
 
-    ls -lah merged.preheader.bam merged.bam merged.bam.bai merged.sm_manifest.txt
+    ls -lah merged.bam merged.bam.bai merged.sm_manifest.txt
     """
 }
 
@@ -190,16 +218,24 @@ WORKFLOW
 */
 workflow {
 
-    Channel
-        .fromList(bamList)
-        .map { file(it) }
-        .collect()
-        .set { all_bams_ch }
-
     def manifest_lines = bamList.collect { "  - ${it}" }
 
-    MERGE_ALL_BAMS_AND_FIX_SM_HEADER(
-        all_bams_ch,
+    if( params.premerged_bam ) {
+        println "Skipping merge; using pre-merged BAM: ${params.premerged_bam}"
+        preheader_ch = Channel.fromPath(params.premerged_bam.toString(), checkIfExists: true)
+    }
+    else {
+        Channel
+            .fromList(bamList)
+            .map { file(it) }
+            .collect()
+            .set { all_bams_ch }
+
+        preheader_ch = MERGE_BAMS(all_bams_ch)
+    }
+
+    FIX_SM_HEADER(
+        preheader_ch,
         unifiedSM,
         manifest_lines
     )
