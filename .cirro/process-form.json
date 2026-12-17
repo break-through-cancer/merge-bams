@@ -14,6 +14,18 @@
         "description": "S3 path to an already-merged BAM (e.g. merged.preheader.bam from a run that failed after the merge). If set, the merge is skipped and only the SM header rewrite, reheader and index run.",
         "type": "string",
         "default": ""
+      },
+      "stream_test": {
+        "title": "BAM streaming test (diagnostic)",
+        "description": "If checked, nothing is merged. The pipeline instead tests whether a task can read one region of the BAM straight from S3 without downloading the whole file. Launch it on the dataset holding the big BAM.",
+        "type": "boolean",
+        "default": false
+      },
+      "stream_region_bp": {
+        "title": "Streaming test region size (bp)",
+        "description": "Size of the window read from the middle of the busiest contig. Only used when the streaming test is checked.",
+        "type": "integer",
+        "default": 200000
       }
     },
     "required": [

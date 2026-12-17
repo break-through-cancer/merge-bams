@@ -15,6 +15,17 @@ params.max_sm_len  = params.max_sm_len  ?: 200
 // and only the SM rewrite + reheader + index run on it. --bams is still used to build the SM name.
 params.premerged_bam = params.premerged_bam ?: null
 
+// --- BAM streaming test (diagnostic; does not merge anything) ---
+// When stream_test is true, the pipeline skips merging and instead checks whether a BAM can be
+// read straight from S3 by region (no staging of the whole file). Launch it on the dataset that
+// holds the big BAM: the first entry of --bams (filled in by .cirro/preprocess.py) is used, or
+// pass --stream_bam s3://bucket/path/merged.bam explicitly. The .bai must sit next to it.
+params.stream_test      = params.stream_test      ?: false
+params.stream_bam       = params.stream_bam       ?: null
+params.stream_region_bp = params.stream_region_bp ?: 200000
+params.stream_aws_region = params.stream_aws_region ?: "us-east-1"
+params.stream_container = params.stream_container ?: "quay.io/biocontainers/samtools:1.20--h50ea8bc_0"
+
 
 /*
 ------------------------------------------------------------
@@ -213,10 +224,130 @@ EOF
 
 /*
 ============================================================
+STREAM_TEST — can a task read one region of a big BAM straight from S3?
+============================================================
+The BAM is passed as a plain string (val), NOT a path, so Nextflow does not stage it.
+samtools reads s3:// directly, so only the .bai and the byte ranges for the region move.
+It needs AWS credentials: it does not know about Batch task roles, so the script fetches
+the task's temporary credentials from the container/instance metadata endpoint and exports
+them as env vars (never printed). Every stage is logged to stream_test_report.txt so a
+failure says where it broke (tool, credentials, index, region read).
+============================================================
+*/
+process STREAM_TEST {
+    tag "stream_test"
+    container "${params.stream_container}"
+    publishDir "${params.outdir}", mode: 'copy'
+
+    input:
+        val bam_uri
+        val region_bp
+
+    output:
+        path "stream_test_report.txt"
+
+    script:
+    """
+    set -uo pipefail
+    REPORT=stream_test_report.txt
+    BAM='${bam_uri}'
+    BP=${region_bp}
+    export AWS_DEFAULT_REGION='${params.stream_aws_region}'
+    log() { echo "\$*" | tee -a "\$REPORT"; }
+    : > "\$REPORT"
+
+    log "=== STREAM TEST ==="
+    log "BAM: \$BAM"
+    case "\$BAM" in s3://*) ;; *) log "FAIL: BAM is not an s3:// URI"; exit 1;; esac
+
+    log "=== 1. TOOLS ==="
+    samtools --version | head -n 12 | tee -a "\$REPORT"
+    for t in curl wget aws; do
+        if command -v \$t >/dev/null 2>&1; then log "have \$t"; else log "no \$t"; fi
+    done
+
+    log "=== 2. CREDENTIALS ==="
+    field() { sed -n "s/.*\\"\$1\\" *: *\\"\\([^\\"]*\\)\\".*/\\1/p" | head -n 1; }
+    fetch() { if command -v curl >/dev/null 2>&1; then curl -sS --max-time 10 "\$@"; else return 1; fi; }
+    CREDS=""
+    if [ -n "\${AWS_ACCESS_KEY_ID:-}" ]; then
+        log "source: environment variables already set"
+    elif [ -n "\${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}" ]; then
+        log "source: ECS task role (container credentials endpoint)"
+        CREDS=\$(fetch "http://169.254.170.2\${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI}") || true
+    elif [ -n "\${AWS_CONTAINER_CREDENTIALS_FULL_URI:-}" ]; then
+        log "source: AWS_CONTAINER_CREDENTIALS_FULL_URI"
+        CREDS=\$(fetch "\${AWS_CONTAINER_CREDENTIALS_FULL_URI}") || true
+    else
+        log "source: EC2 instance profile (IMDSv2)"
+        TOKEN=\$(fetch -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300") || true
+        ROLE=\$(fetch -H "X-aws-ec2-metadata-token: \$TOKEN" "http://169.254.169.254/latest/meta-data/iam/security-credentials/") || true
+        log "instance role: \${ROLE:-<none>}"
+        [ -n "\${ROLE:-}" ] && CREDS=\$(fetch -H "X-aws-ec2-metadata-token: \$TOKEN" "http://169.254.169.254/latest/meta-data/iam/security-credentials/\$ROLE") || true
+    fi
+    if [ -n "\$CREDS" ]; then
+        export AWS_ACCESS_KEY_ID=\$(echo "\$CREDS" | field AccessKeyId)
+        export AWS_SECRET_ACCESS_KEY=\$(echo "\$CREDS" | field SecretAccessKey)
+        export AWS_SESSION_TOKEN=\$(echo "\$CREDS" | field Token)
+        log "credentials expire: \$(echo "\$CREDS" | field Expiration)"
+    fi
+    if [ -z "\${AWS_ACCESS_KEY_ID:-}" ] || [ -z "\${AWS_SECRET_ACCESS_KEY:-}" ]; then
+        log "FAIL: no AWS credentials could be obtained (need curl in the container, or a different stream_container)"
+        exit 1
+    fi
+    log "credentials: obtained (key id ends ...\${AWS_ACCESS_KEY_ID: -4})"
+
+    log "=== 3. INDEX (reads only the .bai) ==="
+    T0=\$(date +%s)
+    if ! samtools idxstats "\$BAM" > idxstats.txt 2> idxstats.err; then
+        log "FAIL: samtools idxstats could not open the BAM/index:"; cat idxstats.err | tee -a "\$REPORT"; exit 1
+    fi
+    log "idxstats ok in \$(( \$(date +%s) - T0 ))s"
+
+    # longest contig that has reads (not the busiest: chrM is tiny and extremely deep),
+    # and a window of BP bases in its middle
+    read CONTIG LEN MAPPED < <(awk '\$1!="*" && \$3>0 {print \$2, \$1, \$3}' idxstats.txt | sort -k1,1nr | head -n 1 | awk '{print \$2, \$1, \$3}')
+    START=\$(( LEN / 2 ))
+    END=\$(( START + BP ))
+    REGION="\${CONTIG}:\${START}-\${END}"
+    log "chosen region: \$REGION (contig has \$MAPPED mapped reads)"
+
+    log "=== 4. REGION READ (what one shard would do) ==="
+    T0=\$(date +%s)
+    if ! samtools view -b "\$BAM" "\$REGION" -o shard.bam 2> view.err; then
+        log "FAIL: samtools view of the region failed:"; cat view.err | tee -a "\$REPORT"; exit 1
+    fi
+    SECS=\$(( \$(date +%s) - T0 ))
+    samtools index shard.bam
+    samtools quickcheck -v shard.bam && log "shard.bam passes quickcheck"
+    log "region read took \${SECS}s"
+    log "reads in region: \$(samtools view -c shard.bam)"
+    log "shard.bam size: \$(ls -lh shard.bam | awk '{print \$5}')"
+    log "tmp disk used by the task dir: \$(du -sh . | cut -f1)"
+    log "=== RESULT: streaming works for this task role ==="
+    """
+}
+
+
+/*
+============================================================
 WORKFLOW
 ============================================================
 */
 workflow {
+    if( params.stream_test.toString() == 'true' ) {
+        def streamUri = (params.stream_bam ?: bamList[0]).toString()
+        if( bamList.size() > 1 && !params.stream_bam )
+            println "WARNING: stream_test uses only the first of ${bamList.size()} BAMs: ${streamUri}"
+        println "STREAM TEST on ${streamUri}"
+        STREAM_TEST(streamUri, params.stream_region_bp)
+    }
+    else {
+        MERGE_FLOW()
+    }
+}
+
+workflow MERGE_FLOW {
 
     def manifest_lines = bamList.collect { "  - ${it}" }
 
