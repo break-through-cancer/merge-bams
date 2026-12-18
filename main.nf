@@ -20,11 +20,11 @@ params.premerged_bam = params.premerged_bam ?: null
 // read straight from S3 by region (no staging of the whole file). Launch it on the dataset that
 // holds the big BAM: the first entry of --bams (filled in by .cirro/preprocess.py) is used, or
 // pass --stream_bam s3://bucket/path/merged.bam explicitly. The .bai must sit next to it.
-params.stream_test      = params.stream_test      ?: false
-params.stream_bam       = params.stream_bam       ?: null
-params.stream_region_bp = params.stream_region_bp ?: 200000
-params.stream_aws_region = params.stream_aws_region ?: "us-east-1"
-params.stream_container = params.stream_container ?: "quay.io/biocontainers/samtools:1.20--h50ea8bc_0"
+if (!params.containsKey('stream_test'))       params.stream_test       = false
+if (!params.containsKey('stream_bam'))        params.stream_bam        = null
+if (!params.containsKey('stream_region_bp'))  params.stream_region_bp  = 200000
+if (!params.containsKey('stream_aws_region')) params.stream_aws_region = "us-east-1"
+if (!params.containsKey('stream_container'))  params.stream_container  = "quay.io/biocontainers/samtools:1.20--h50ea8bc_0"
 
 
 /*
@@ -268,16 +268,23 @@ process STREAM_TEST {
 
     log "=== 2. CREDENTIALS ==="
     field() { sed -n "s/.*\\"\$1\\" *: *\\"\\([^\\"]*\\)\\".*/\\1/p" | head -n 1; }
+    # fetch: any HTTP method/headers, needs curl (IMDSv2 needs a PUT)
     fetch() { if command -v curl >/dev/null 2>&1; then curl -sS --max-time 10 "\$@"; else return 1; fi; }
+    # get: plain GET of one URL with curl or, failing that, wget (enough for the ECS endpoint)
+    get() {
+        if command -v curl >/dev/null 2>&1; then curl -sS --max-time 10 "\$1"
+        elif command -v wget >/dev/null 2>&1; then wget -qO- -T 10 "\$1"
+        else echo "neither curl nor wget is available" >&2; return 1; fi
+    }
     CREDS=""
     if [ -n "\${AWS_ACCESS_KEY_ID:-}" ]; then
         log "source: environment variables already set"
     elif [ -n "\${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}" ]; then
         log "source: ECS task role (container credentials endpoint)"
-        CREDS=\$(fetch "http://169.254.170.2\${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI}") || true
+        CREDS=\$(get "http://169.254.170.2\${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI}") || log "credential endpoint request failed"
     elif [ -n "\${AWS_CONTAINER_CREDENTIALS_FULL_URI:-}" ]; then
         log "source: AWS_CONTAINER_CREDENTIALS_FULL_URI"
-        CREDS=\$(fetch "\${AWS_CONTAINER_CREDENTIALS_FULL_URI}") || true
+        CREDS=\$(get "\${AWS_CONTAINER_CREDENTIALS_FULL_URI}") || log "credential endpoint request failed"
     else
         log "source: EC2 instance profile (IMDSv2)"
         TOKEN=\$(fetch -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300") || true
@@ -292,7 +299,7 @@ process STREAM_TEST {
         log "credentials expire: \$(echo "\$CREDS" | field Expiration)"
     fi
     if [ -z "\${AWS_ACCESS_KEY_ID:-}" ] || [ -z "\${AWS_SECRET_ACCESS_KEY:-}" ]; then
-        log "FAIL: no AWS credentials could be obtained (need curl in the container, or a different stream_container)"
+        log "FAIL: no AWS credentials could be obtained (the container needs curl or wget, or set a different stream_container)"
         exit 1
     fi
     log "credentials: obtained (key id ends ...\${AWS_ACCESS_KEY_ID: -4})"
