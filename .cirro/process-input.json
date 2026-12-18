@@ -4,5 +4,7 @@
     "outdir": "$.params.dataset.s3|/data/",
     "gatk_docker": "$.dataset.params.gatk_docker",
     "premerged_bam": "$.dataset.params.premerged_bam",
-    "minimum_allele_frequency": "0.0"
+    "minimum_allele_frequency": "0.0",
+    "stream_test": "$.dataset.params.stream_test",
+    "stream_region_bp": "$.dataset.params.stream_region_bp"
 }
